@@ -258,7 +258,7 @@ fun ReadBookScreen(
     )
     AppAlertDialog(
         show = addToBookshelfDialog != null,
-        onDismissRequest = { onIntent(ReadBookIntent.ExitWithoutAddingCurrentBookToBookshelf) },
+        onDismissRequest = { onIntent(ReadBookIntent.DismissDialog) },
         title = stringResource(R.string.add_to_bookshelf),
         text = stringResource(
             R.string.check_add_bookshelf,
@@ -267,7 +267,7 @@ fun ReadBookScreen(
         confirmText = stringResource(R.string.ok),
         onConfirm = { onIntent(ReadBookIntent.ConfirmAddCurrentBookToBookshelf) },
         dismissText = stringResource(R.string.cancel),
-        onDismiss = { onIntent(ReadBookIntent.ExitWithoutAddingCurrentBookToBookshelf) },
+        onDismiss = { onIntent(ReadBookIntent.DismissDialog) },
     )
     AppAlertDialog(
         show = externalUrlDialog != null,
