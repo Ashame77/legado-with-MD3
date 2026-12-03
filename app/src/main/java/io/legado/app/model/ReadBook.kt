@@ -12,6 +12,7 @@ import io.legado.app.data.entities.readRecord.ReadRecord
 import io.legado.app.data.entities.readRecord.ReadRecordSession
 import io.legado.app.data.repository.HighlightRuleRepository
 import io.legado.app.data.repository.ReadRecordRepository
+import io.legado.app.domain.gateway.AppShellSettingsGateway
 import io.legado.app.domain.gateway.BackupSettingsGateway
 import io.legado.app.domain.gateway.OtherSettingsGateway
 import io.legado.app.domain.gateway.ReadSettingsGateway
@@ -39,7 +40,6 @@ import io.legado.app.help.book.isLocalModified
 import io.legado.app.help.book.isLocalTxt
 import io.legado.app.help.book.isMarkdown
 import io.legado.app.help.book.isPdf
-import io.legado.app.help.book.isSameNameAuthor
 import io.legado.app.help.book.readSimulating
 import io.legado.app.help.book.simulatedTotalChapterNum
 import io.legado.app.help.book.update
@@ -142,6 +142,7 @@ object ReadBook : CoroutineScope by MainScope(), KoinComponent {
     @Volatile
     var book: Book? = null
         private set
+    @Volatile
     var callBack: CallBack? = null
 
     /**
@@ -182,6 +183,7 @@ object ReadBook : CoroutineScope by MainScope(), KoinComponent {
     private val readRecordRepository: ReadRecordRepository by inject()
     private val readAloudSessionStore: ReadAloudSessionStore by inject()
     private val readSettingsGateway: ReadSettingsGateway by inject()
+    private val appShellSettingsGateway: AppShellSettingsGateway by inject()
     private val otherSettingsGateway: OtherSettingsGateway by inject()
     private val backupSettingsGateway: BackupSettingsGateway by inject()
     private var lastReadLength: Long = 0
@@ -202,6 +204,7 @@ object ReadBook : CoroutineScope by MainScope(), KoinComponent {
     /* 跳转进度前进度记录 */
     var lastBookProgress: BookProgress? = null
     private var readingAnchorJumpCount = 0
+    private var internalLinkReturnProgress: BookProgress? = null
 
     /* web端阅读进度记录 */
     var webBookProgress: BookProgress? = null
@@ -291,11 +294,11 @@ object ReadBook : CoroutineScope by MainScope(), KoinComponent {
     /** 当前会话是否正指向该 URL 的书。 */
     fun isCurrentBook(bookUrl: String): Boolean = book?.bookUrl == bookUrl
 
-    /** 当前会话是否正指向与 [other] 同名同作者的书。 */
-    fun isCurrentBook(other: Book): Boolean = book?.isSameNameAuthor(other) == true
+    fun isCurrentBook(other: Book): Boolean = isCurrentBook(other.bookUrl)
 
     /** 用同一本书的新实例替换当前会话持有的 Book（仅替换引用，不重置章节/进度）。 */
     fun replaceCurrentBook(book: Book) {
+        if (!isCurrentBook(book)) internalLinkReturnProgress = null
         this.book = book
         publishSnapshot()
     }
@@ -311,6 +314,7 @@ object ReadBook : CoroutineScope by MainScope(), KoinComponent {
     /** 清空当前会话持有的 Book（仅置空引用，不动章节/进度状态）。 */
     fun clearCurrentBook() {
         book = null
+        internalLinkReturnProgress = null
         publishSnapshot()
     }
 
@@ -352,6 +356,7 @@ object ReadBook : CoroutineScope by MainScope(), KoinComponent {
         upWebBook(book)
         lastBookProgress = null
         readingAnchorJumpCount = 0
+        internalLinkReturnProgress = null
         webBookProgress = null
         TextFile.clear()
         MarkdownFile.clear()
@@ -782,26 +787,49 @@ object ReadBook : CoroutineScope by MainScope(), KoinComponent {
     }
 
     fun saveReadingAnchorBeforeChapterJump(targetChapterIndex: Int, targetChapterPos: Int = 0) {
-        if (!ReadBookConfig.readingAnchorEnabled) return
         if (targetChapterIndex == durChapterIndex && targetChapterPos == durChapterPos) return
+        internalLinkReturnProgress = null
+        if (!ReadBookConfig.readingAnchorEnabled) return
         saveCurrentBookProgress()
         if (lastBookProgress != null) readingAnchorJumpCount++
     }
 
     fun hasReadingAnchor(): Boolean =
-        ReadBookConfig.readingAnchorEnabled && lastBookProgress != null && readingAnchorJumpCount >= 2
+        ReadBookConfig.readingAnchorEnabled && (internalLinkReturnProgress != null ||
+                (lastBookProgress != null && readingAnchorJumpCount >= 2))
 
-    fun discardReadingAnchor() {
+    fun discardReadingAnchor(fromCapsule: Boolean = false) {
+        if (fromCapsule && internalLinkReturnProgress != null) {
+            internalLinkReturnProgress = null
+            return
+        }
         lastBookProgress = null
         readingAnchorJumpCount = 0
     }
 
     //恢复跳转前进度
-    fun restoreLastBookProgress() {
+    fun restoreLastBookProgress(fromCapsule: Boolean = false) {
+        if (fromCapsule) {
+            internalLinkReturnProgress?.let { progress ->
+                internalLinkReturnProgress = null
+                setProgress(progress)
+                return
+            }
+        }
         lastBookProgress?.let {
             setProgress(it)
             discardReadingAnchor()
         }
+    }
+
+    // The callback is attached for the ViewModel lifetime, including reader child pages.
+    // Attachment is a UI presence signal. Requests can outlive detachment.
+    internal fun hasAttachedReader(bookUrl: String): Boolean =
+        callBack != null && book?.bookUrl == bookUrl
+
+    @Synchronized
+    internal fun onRecoveredChapterPublished(bookUrl: String) {
+        if (book?.bookUrl == bookUrl) clearTextChapter()
     }
 
     @Synchronized
@@ -1274,14 +1302,22 @@ object ReadBook : CoroutineScope by MainScope(), KoinComponent {
         durChapterPos: Int = 0,
         upContent: Boolean = true,
         preserveReadAloudPosition: Boolean = false,
+        fromInternalLink: Boolean = false,
         success: (() -> Unit)? = null
     ) {
+        if (fromInternalLink && index == durChapterIndex && durChapterPos == ReadBook.durChapterPos) return
         prepareManualNavigation()
         // 实时读取章节数而不是依赖缓存 chapterSize：更新目录后 chapterSize 若未同步，
         // 新增章节的 index 会超出旧值而被下方守卫静默吞掉，表现为「点击新章节无法跳转」。
         val chapterCount = book?.bookUrl?.let { appDb.bookChapterDao.getChapterCount(it) }
             ?: chapterSize
-        if (index < chapterCount) {
+        if (index in 0 until chapterCount) {
+            if (fromInternalLink && ReadBookConfig.readingAnchorEnabled) {
+                // Book 的进度异步写入，以点击链接时阅读器的实时位置为准。
+                internalLinkReturnProgress = book?.let {
+                    BookProgress(it).copy(durChapterIndex = durChapterIndex, durChapterPos = ReadBook.durChapterPos)
+                }
+            }
             clearTextChapter()
             if (upContent) renderCallBack?.upContent()
             durChapterIndex = index
@@ -1441,11 +1477,13 @@ object ReadBook : CoroutineScope by MainScope(), KoinComponent {
     fun loadInitialContent(
         resetPageOffset: Boolean,
         preserveReadAloudPosition: Boolean = false,
+        onMissingContent: (() -> Unit)? = null,
         success: (() -> Unit)? = null,
     ) {
         val currentIndex = durChapterIndex
         loadContent(currentIndex, resetPageOffset = resetPageOffset,
-            preserveReadAloudPosition = preserveReadAloudPosition) {
+            preserveReadAloudPosition = preserveReadAloudPosition,
+            onMissingContent = onMissingContent) {
             success?.invoke()
             if (prefetchNextChapterEnabled) loadContent(currentIndex + 1, resetPageOffset = resetPageOffset)
             if (prefetchPrevChapterEnabled) loadContent(currentIndex - 1, resetPageOffset = resetPageOffset)
@@ -1493,6 +1531,7 @@ object ReadBook : CoroutineScope by MainScope(), KoinComponent {
         upContent: Boolean = true,
         resetPageOffset: Boolean = false,
         preserveReadAloudPosition: Boolean = false,
+        onMissingContent: (() -> Unit)? = null,
         success: (() -> Unit)? = null
     ) {
         Coroutine.async {
@@ -1525,12 +1564,17 @@ object ReadBook : CoroutineScope by MainScope(), KoinComponent {
                         preserveReadAloudPosition,
                         success = success
                     )
-                } ?: download(
-                    downloadScope,
-                    chapter,
-                    resetPageOffset,
-                    preserveReadAloudPosition = preserveReadAloudPosition,
-                )
+                } ?: if (onMissingContent != null) {
+                    removeLoading(index)
+                    withContext(Main) { onMissingContent() }
+                } else {
+                    download(
+                        downloadScope,
+                        chapter,
+                        resetPageOffset,
+                        preserveReadAloudPosition = preserveReadAloudPosition,
+                    )
+                }
             }
         }.onError {
             removeLoading(index)
@@ -1877,7 +1921,14 @@ object ReadBook : CoroutineScope by MainScope(), KoinComponent {
     }
 
     fun pageAnim(): Int {
-        return book?.getPageAnim() ?: ReadBookConfig.pageAnim
+        val configured = book?.getPageAnim() ?: ReadBookConfig.pageAnim
+        val eInkGlobalMode = runCatching {
+            appShellSettingsGateway.currentSettings.eInkGlobalMode
+        }.getOrDefault(false)
+        return io.legado.app.constant.PageAnim.resolveEffectivePageAnim(
+            configuredPageAnim = configured,
+            eInkGlobalMode = eInkGlobalMode,
+        )
     }
 
     fun setCharset(charset: String) {
@@ -2071,13 +2122,16 @@ object ReadBook : CoroutineScope by MainScope(), KoinComponent {
         }
     }
 
-    fun onChapterListUpdated(newBook: Book) {
-        if (newBook.isSameNameAuthor(book)) {
+    /** [previousBookUrl] 是换源或目录规则改写 URL 前的副本标识。 */
+    fun onChapterListUpdated(newBook: Book, previousBookUrl: String = newBook.bookUrl) {
+        // 目录规则也可能直接修改阅读器已持有的 Book 实例。
+        if (isCurrentBook(previousBookUrl) || book === newBook) {
             // 本地 TXT 改目录规则后，旧目录中的章节序号已经不再能表示同一段正文。
             // 在替换目录前保留当前章节的文件偏移，随后在新目录中重新定位，避免目录
             // 已更新而阅读页仍显示旧章节标题和序号。
             val currentChapterStart = readerChapterInputWindow.current?.chapter?.start
             book = newBook
+            internalLinkReturnProgress = null
             chapterSize = newBook.totalChapterNum
             simulatedChapterSize = newBook.simulatedTotalChapterNum()
             if (newBook.isLocalTxt && currentChapterStart != null) {
